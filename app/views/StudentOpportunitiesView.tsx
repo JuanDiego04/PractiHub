@@ -257,6 +257,7 @@ export default function StudentOpportunitiesView({
     setMessage('')
     let cvPath: string | null = null
     let fileUploaded = false
+    let preserveUploadedFile = false
     try {
       const { data: { user }, error: authError } = await supabase.auth.getUser()
       if (authError) throw new Error(`No se pudo verificar la sesión: ${authError.message}`)
@@ -271,27 +272,44 @@ export default function StudentOpportunitiesView({
       if (uploadError) throw new Error(`No se pudo subir tu hoja de vida: ${uploadError.message}`)
       fileUploaded = true
 
-      const { error: insertError } = await supabase
-        .from('postulaciones')
-        .insert({
-          id: applicationId,
-          oferta_id: offer.id,
-          estudiante_id: user.id,
-          empresa_id: offer.empresa_id,
-          estado: 'pendiente',
-          tutor_id: null,
-          descripcion_perfil: profileDescription,
-          cv_path: cvPath,
-        })
-      if (insertError) throw new Error(`No se pudo guardar tu postulación: ${insertError.message}`)
-
-      setApplications((current) => [{
+      const applicationPayload = {
         id: applicationId,
         oferta_id: offer.id,
-        estado: 'pendiente',
+        estudiante_id: user.id,
+        empresa_id: offer.empresa_id,
+        estado: 'pendiente' as const,
+        tutor_id: null,
         descripcion_perfil: profileDescription,
-        cv_path: cvPath || '',
-        created_at: new Date().toISOString(),
+        cv_path: cvPath,
+      }
+      const { data: insertedApplication, error: insertError } = await supabase
+        .from('postulaciones')
+        .insert(applicationPayload)
+        .select('id, oferta_id, estado, descripcion_perfil, cv_path, created_at')
+        .single()
+
+      let savedApplication = insertedApplication
+      if (insertError) {
+        const { data: verifiedApplication, error: verificationError } = await supabase
+          .from('postulaciones')
+          .select('id, oferta_id, estado, descripcion_perfil, cv_path, created_at')
+          .eq('id', applicationId)
+          .eq('estudiante_id', user.id)
+          .maybeSingle()
+
+        if (verificationError) {
+          preserveUploadedFile = true
+          throw new Error(`Supabase no confirmó si la postulación se guardó. La hoja de vida se conservó; actualiza la página y revisa tus postulaciones antes de volver a enviarla. Detalle: ${verificationError.message}`)
+        }
+        if (!verifiedApplication || verifiedApplication.cv_path !== cvPath) {
+          throw new Error(`No se pudo guardar tu postulación: ${insertError.message}`)
+        }
+        savedApplication = verifiedApplication
+      }
+      if (!savedApplication) throw new Error('Supabase no devolvió la postulación guardada.')
+
+      setApplications((current) => [{
+        ...savedApplication,
         oferta: offer.titulo,
         interview: null,
       }, ...current])
@@ -300,7 +318,7 @@ export default function StudentOpportunitiesView({
       setActiveTab('postulaciones')
       setMessage(`Tu postulación a «${offer.titulo}» se envió correctamente.`)
     } catch (submitFailure) {
-      if (cvPath && fileUploaded) {
+      if (cvPath && fileUploaded && !preserveUploadedFile) {
         const { error: cleanupError } = await supabase.storage.from('hojas_vida').remove([cvPath])
         if (cleanupError) {
           setError(`${submitFailure instanceof Error ? submitFailure.message : 'No se pudo enviar la postulación.'} Además, no se pudo retirar la hoja de vida temporal: ${cleanupError.message}`)

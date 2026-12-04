@@ -26,8 +26,21 @@ body {
 }
 
 html[data-theme='light'] {
-  --background: #f8fafc;
-  --foreground: #0f172a;
+  --background: #edf2f5;
+  --foreground: #1e293b;
+  --color-slate-950: #dce6eb;
+  --color-slate-900: #edf2f5;
+  --color-slate-800: #e3ebef;
+  --color-slate-700: #d4e0e5;
+  --color-slate-600: #bdcbd2;
+  --color-slate-500: #94a8b1;
+  --color-slate-400: #8297a1;
+  --color-slate-300: #d0dce1;
+  --color-slate-200: #e3eaee;
+  --color-slate-100: #edf2f5;
+  --color-emerald-300: #72c6a5;
+  --color-emerald-400: #41b486;
+  --color-emerald-500: #15966f;
   color-scheme: light;
 }
 
@@ -35,32 +48,13 @@ html[data-theme='dark'] {
   color-scheme: dark;
 }
 
-html[data-theme='light'] [class*='bg-slate-950'] {
-  background-color: #ffffff;
-}
-
-html[data-theme='light'] [class*='bg-slate-900'] {
-  background-color: #f8fafc;
-}
-
-html[data-theme='light'] [class*='bg-slate-800'] {
-  background-color: #f1f5f9;
-}
-
-html[data-theme='light'] [class*='bg-slate-700'] {
-  background-color: #e2e8f0;
-}
-
-html[data-theme='light'] [class*='bg-slate-600'] {
-  background-color: #cbd5e1;
-}
-
-html[data-theme='light'] [class*='bg-slate-400'] {
-  background-color: #cbd5e1;
-}
-
 html[data-theme='light'] [class*='text-white'] {
   color: #0f172a;
+}
+
+html[data-theme='light'] [class*='text-slate-950'],
+html[data-theme='light'] [class*='text-slate-800'] {
+  color: #1e293b;
 }
 
 html[data-theme='light'] [class*='text-slate-100'] {
@@ -101,15 +95,31 @@ html[data-theme='light'] [class*='text-amber-400'] {
   color: #92400e;
 }
 
+html[data-theme='light'] [class*='text-rose-'] {
+  color: #9f1239;
+}
+
+html[data-theme='light'] [class*='text-blue-'] {
+  color: #1d4ed8;
+}
+
+html[data-theme='light'] [class*='text-violet-'] {
+  color: #6d28d9;
+}
+
+html[data-theme='light'] [class*='text-sky-'] {
+  color: #0369a1;
+}
+
 html[data-theme='light'] [class*='border-slate-800'],
 html[data-theme='light'] [class*='border-slate-700'] {
-  border-color: #cbd5e1;
+  border-color: #c5d3d9;
 }
 
 html[data-theme='light'] [class*='border-slate-600'] {
-  border-color: #94a3b8;
+  border-color: #afc0c7;
 }
 
 html[data-theme='light'] [class*='border-slate-500'] {
-  border-color: #94a3b8;
+  border-color: #afc0c7;
 }

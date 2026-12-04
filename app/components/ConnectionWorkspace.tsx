@@ -53,6 +53,7 @@ interface SharedStudent {
   fecha_inicio: string | null
   fecha_fin: string | null
   estado: string
+  en_comun: boolean
 }
 
 function formatDate(value: string) {
@@ -89,7 +90,6 @@ export default function ConnectionWorkspace({
   const [messages, setMessages] = useState<ConnectionMessage[]>([])
   const [students, setStudents] = useState<SharedStudent[]>([])
   const [loading, setLoading] = useState(true)
-  const [loadError, setLoadError] = useState('')
   const [messageError, setMessageError] = useState('')
   const [studentError, setStudentError] = useState('')
   const [notice, setNotice] = useState('')
@@ -103,6 +103,7 @@ export default function ConnectionWorkspace({
   const [endDate, setEndDate] = useState('')
   const [supervisor, setSupervisor] = useState('')
   const [linkingStudent, setLinkingStudent] = useState(false)
+  const [confirmingStudentId, setConfirmingStudentId] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const fetchMessages = useCallback(async () => {
@@ -137,64 +138,44 @@ export default function ConnectionWorkspace({
   }, [connection.connection_id])
 
   const fetchStudents = useCallback(async () => {
-    const instructorId = role === 'instructor' ? userId : connection.other_profile_id
-    const companyId = role === 'empresa' ? userId : connection.other_profile_id
-    const { data: assignments, error: assignmentsError } = await supabase
-      .from('tutor_estudiantes')
-      .select('id, estudiante_id, cargo, fecha_inicio, fecha_fin, estado')
-      .eq('tutor_id', instructorId)
-      .eq('empresa_id', companyId)
-      .order('created_at', { ascending: false })
+    const { data, error } = await supabase.rpc('list_instructor_company_students', {
+      p_connection_id: connection.connection_id,
+    })
 
-    if (assignmentsError) {
-      throw new Error(`No se pudieron cargar los aprendices vinculados: ${assignmentsError.message}`)
+    if (error) {
+      throw new Error(`No se pudieron cargar los aprendices de esta conexión: ${error.message}`)
     }
 
-    if (!assignments?.length) return []
-
-    const studentIds = assignments.map((assignment) => assignment.estudiante_id)
-    const { data: profiles, error: profilesError } = await supabase
-      .from('perfiles')
-      .select('id, nombre, email')
-      .in('id', studentIds)
-
-    if (profilesError) {
-      throw new Error(`No se pudieron cargar los perfiles de los aprendices: ${profilesError.message}`)
-    }
-
-    const profilesById = new Map((profiles ?? []).map((profile) => [profile.id, profile]))
-    return assignments.flatMap((assignment) => {
-      const profile = profilesById.get(assignment.estudiante_id)
-      if (!profile) return []
-
-      return [{
-        id: assignment.id,
-        estudiante_id: assignment.estudiante_id,
-        nombre: profile.nombre,
-        email: profile.email,
-        cargo: assignment.cargo,
-        fecha_inicio: assignment.fecha_inicio,
-        fecha_fin: assignment.fecha_fin,
-        estado: assignment.estado,
-      }]
-    }) as SharedStudent[]
-  }, [connection.other_profile_id, role, userId])
+    return (data ?? []) as SharedStudent[]
+  }, [connection.connection_id])
 
   const loadWorkspace = useCallback(async (showLoading = false) => {
     if (showLoading) setLoading(true)
-    setLoadError('')
 
-    try {
-      const [nextMessages, nextStudents] = await Promise.all([fetchMessages(), fetchStudents()])
-      setMessages(nextMessages)
-      setStudents(nextStudents)
-    } catch (workspaceError) {
-      setLoadError(workspaceError instanceof Error
-        ? workspaceError.message
-        : 'No se pudo cargar el espacio de colaboración.')
-    } finally {
-      setLoading(false)
+    const [messagesResult, studentsResult] = await Promise.allSettled([
+      fetchMessages(),
+      fetchStudents(),
+    ])
+
+    if (messagesResult.status === 'fulfilled') {
+      setMessages(messagesResult.value)
+      setMessageError('')
+    } else {
+      setMessageError(messagesResult.reason instanceof Error
+        ? messagesResult.reason.message
+        : 'No se pudieron cargar los comentarios y documentos.')
     }
+
+    if (studentsResult.status === 'fulfilled') {
+      setStudents(studentsResult.value)
+      setStudentError('')
+    } else {
+      setStudentError(studentsResult.reason instanceof Error
+        ? studentsResult.reason.message
+        : 'No se pudieron cargar los aprendices vinculados.')
+    }
+
+    setLoading(false)
   }, [fetchMessages, fetchStudents])
 
   useEffect(() => {
@@ -267,15 +248,32 @@ export default function ConnectionWorkspace({
         : 'No se pudo enviar el comentario.'
 
       if (uploadedPath && !messageSaved) {
-        const { error: cleanupError } = await supabase.storage
-          .from(DOCUMENT_BUCKET)
-          .remove([uploadedPath])
-        if (cleanupError) {
-          errorMessage += ` No se pudo limpiar el archivo que quedó pendiente: ${cleanupError.message}`
+        const { data: savedMessage, error: verifyError } = await supabase
+          .from('conexiones_mensajes')
+          .select('id')
+          .eq('connection_id', connection.connection_id)
+          .eq('archivo_path', uploadedPath)
+          .maybeSingle()
+
+        if (verifyError) {
+          errorMessage += ` No se pudo comprobar si el comentario se guardó; el archivo se conservó. ${verifyError.message}`
+        } else if (savedMessage) {
+          messageSaved = true
+          setComment('')
+          setSelectedFile(null)
+          if (fileInputRef.current) fileInputRef.current.value = ''
+          setNotice('Comentario enviado.')
+        } else {
+          const { error: cleanupError } = await supabase.storage
+            .from(DOCUMENT_BUCKET)
+            .remove([uploadedPath])
+          if (cleanupError) {
+            errorMessage += ` No se pudo limpiar el archivo que quedó pendiente: ${cleanupError.message}`
+          }
         }
       }
 
-      setMessageError(errorMessage)
+      if (!messageSaved) setMessageError(errorMessage)
     } finally {
       setSending(false)
     }
@@ -324,6 +322,7 @@ export default function ConnectionWorkspace({
       if (error) {
         throw new Error(`No se pudo vincular el aprendiz: ${error.message}. Verifica que la migración de conexiones esté actualizada en Supabase.`)
       }
+
       if (!data?.length) throw new Error('La vinculación no devolvió un aprendiz.')
 
       setStudentEmail('')
@@ -347,6 +346,30 @@ export default function ConnectionWorkspace({
     }
   }
 
+  async function confirmStudent(student: SharedStudent) {
+    setConfirmingStudentId(student.id)
+    setStudentError('')
+    setNotice('')
+
+    try {
+      const { error } = await supabase.rpc('confirm_instructor_company_student', {
+        p_connection_id: connection.connection_id,
+        p_assignment_id: student.id,
+      })
+
+      if (error) throw new Error(`No se pudo confirmar el aprendiz: ${error.message}`)
+
+      setNotice(`${student.nombre} ahora aparece como aprendiz en común.`)
+      setStudents(await fetchStudents())
+    } catch (confirmError) {
+      setStudentError(confirmError instanceof Error
+        ? confirmError.message
+        : 'No se pudo confirmar el aprendiz.')
+    } finally {
+      setConfirmingStudentId(null)
+    }
+  }
+
   return (
     <section className="rounded-2xl border border-slate-700 bg-slate-800 p-5 sm:p-6">
       <button
@@ -357,270 +380,301 @@ export default function ConnectionWorkspace({
         Volver a conexiones
       </button>
 
-      <div className="mb-6">
-        <p className="text-sm font-semibold text-emerald-300">ESPACIO DE COLABORACIÓN</p>
-        <h2 className="mt-2 text-2xl font-bold text-white">{connection.other_name}</h2>
-        <p className="mt-1 text-sm text-slate-400">
-          Comparte comentarios y documentos, y consulta el seguimiento del aprendiz en común.
-        </p>
-      </div>
-
-      <div role="tablist" aria-label="Colaboración" className="mb-6 flex gap-2 border-b border-slate-700 pb-3">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'mensajes'}
-          onClick={() => setActiveTab('mensajes')}
-          className={`rounded-lg px-4 py-2.5 text-sm font-semibold ${
-            activeTab === 'mensajes' ? 'bg-emerald-500 text-slate-950' : 'bg-slate-900 text-slate-300 hover:bg-slate-700'
-          }`}
-        >
-          Comentarios y documentos
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'aprendices'}
-          onClick={() => setActiveTab('aprendices')}
-          className={`rounded-lg px-4 py-2.5 text-sm font-semibold ${
-            activeTab === 'aprendices' ? 'bg-emerald-500 text-slate-950' : 'bg-slate-900 text-slate-300 hover:bg-slate-700'
-          }`}
-        >
-          Aprendices en común ({students.length})
-        </button>
-      </div>
-
       {notice && (
         <p role="status" className="mb-5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-200">
           {notice}
         </p>
       )}
-      {loadError && (
-        <div role="alert" className="mb-5 rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-200">
-          <p>{loadError}</p>
-          <button type="button" onClick={() => void loadWorkspace(true)} className="mt-2 font-semibold underline underline-offset-4">
-            Reintentar
-          </button>
-        </div>
-      )}
-
       {loading ? (
         <p className="rounded-xl bg-slate-900 p-6 text-center text-sm text-slate-400">Cargando colaboración...</p>
-      ) : activeTab === 'mensajes' ? (
-        <div className="space-y-5">
-          <div className="flex items-center justify-between gap-3">
-            <h3 className="font-semibold text-white">Historial de comentarios</h3>
-            <button
-              type="button"
-              disabled={refreshingMessages}
-              onClick={() => void refreshMessages()}
-              className="text-sm font-medium text-emerald-300 underline underline-offset-4 hover:text-emerald-200 disabled:opacity-60"
-            >
-              {refreshingMessages ? 'Actualizando...' : 'Actualizar'}
-            </button>
-          </div>
-          <div className="max-h-[32rem] space-y-3 overflow-y-auto rounded-xl border border-slate-700 bg-slate-900 p-4" aria-live="polite">
-            {messages.length === 0 ? (
-              <p className="py-8 text-center text-sm text-slate-400">
-                Todavía no hay comentarios ni documentos. Inicia la conversación.
-              </p>
-            ) : messages.map((message) => (
-              <article key={message.id} className="rounded-lg border border-slate-700 bg-slate-800 p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="font-semibold text-white">
-                    {message.sender_id === userId ? 'Tú' : connection.other_name}
-                  </p>
-                  <time className="text-xs text-slate-500" dateTime={message.created_at}>
-                    {formatDate(message.created_at)}
-                  </time>
-                </div>
-                {message.contenido && (
-                  <p className="mt-3 whitespace-pre-wrap break-words text-sm leading-6 text-slate-300">
-                    {message.contenido}
-                  </p>
-                )}
-                {message.archivo_path && message.archivo_nombre && message.signed_url && (
-                  <a
-                    href={message.signed_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    download={message.archivo_nombre}
-                    className="mt-3 inline-flex max-w-full items-center gap-2 rounded-lg border border-emerald-400/30 bg-emerald-400/10 px-3 py-2 text-sm font-medium text-emerald-200 underline underline-offset-4"
-                  >
-                    <span className="truncate">{message.archivo_nombre}</span>
-                  </a>
-                )}
-                {message.archivo_path && !message.signed_url && (
-                  <p role="alert" className="mt-3 text-sm text-rose-300">
-                    No se pudo preparar la descarga de {message.archivo_nombre}: {message.download_error ?? 'enlace no disponible'}.
-                  </p>
-                )}
-              </article>
-            ))}
-          </div>
-
-          {messageError && (
-            <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200">
-              {messageError}
-            </p>
-          )}
-
-          <form onSubmit={(event) => void sendMessage(event)} className="space-y-4">
-            <label className="block text-sm font-medium text-slate-300">
-              Comentario
-              <textarea
-                rows={4}
-                maxLength={2000}
-                value={comment}
-                onChange={(event) => setComment(event.target.value)}
-                placeholder="Escribe un comentario para la otra parte..."
-                className="mt-2 w-full resize-y rounded-lg border border-slate-700 bg-slate-900 px-3 py-2.5 text-white outline-none placeholder:text-slate-500 focus:border-emerald-400"
-              />
-              <span className="mt-1 block text-right text-xs text-slate-500">{comment.length}/2000</span>
-            </label>
-
-            <label className="block text-sm font-medium text-slate-300">
-              Adjuntar documento (opcional, máximo 10 MB)
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.jpg,.jpeg,.png"
-                onChange={(event) => setSelectedFile(event.target.files?.[0] ?? null)}
-                className="mt-2 block w-full text-sm text-slate-300 file:mr-3 file:rounded-lg file:border-0 file:bg-slate-700 file:px-3 file:py-2 file:font-semibold file:text-white hover:file:bg-slate-600"
-              />
-            </label>
-            {selectedFile && (
-              <p className="text-xs text-slate-400">
-                {selectedFile.name} · {formatFileSize(selectedFile.size)} · {FILE_TYPES[selectedFile.type] ?? selectedFile.type}
-              </p>
-            )}
-
-            <button
-              type="submit"
-              disabled={sending}
-              className="min-h-11 rounded-lg bg-emerald-400 px-5 py-2.5 text-sm font-semibold text-slate-950 hover:bg-emerald-300 disabled:cursor-wait disabled:opacity-60"
-            >
-              {sending ? 'Enviando...' : 'Enviar'}
-            </button>
-          </form>
-        </div>
       ) : (
-        <div className="space-y-6">
-          {role === 'instructor' ? (
-            <form onSubmit={(event) => void linkStudent(event)} className="rounded-xl border border-slate-700 bg-slate-900 p-4 sm:p-5">
-              <h3 className="text-lg font-semibold text-white">Vincular aprendiz a este seguimiento</h3>
+        <div className="grid gap-6 lg:grid-cols-[minmax(17rem,0.85fr)_minmax(0,1.5fr)]">
+          <div className="space-y-5">
+            <div className="rounded-xl border border-slate-700 bg-slate-900 p-5">
+              <p className="text-sm font-semibold text-emerald-300">ESPACIO DE COLABORACIÓN</p>
+              <h2 className="mt-2 text-2xl font-bold text-white">{connection.other_name}</h2>
               <p className="mt-1 text-sm text-slate-400">
-                La asignación quedará asociada a esta empresa y será visible para ambas partes.
+                Comparte comentarios y documentos, y consulta el seguimiento del aprendiz en común.
               </p>
-              <div className="mt-4 grid gap-4 sm:grid-cols-2">
-                <label className="text-sm font-medium text-slate-300">
-                  Correo del aprendiz
-                  <input
-                    type="email"
-                    required
-                    value={studentEmail}
-                    onChange={(event) => setStudentEmail(event.target.value)}
-                    className="mt-2 min-h-11 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-white outline-none focus:border-emerald-400"
-                  />
-                </label>
-                <label className="text-sm font-medium text-slate-300">
-                  Cargo o área de práctica
-                  <input
-                    required
-                    maxLength={120}
-                    value={studentPosition}
-                    onChange={(event) => setStudentPosition(event.target.value)}
-                    className="mt-2 min-h-11 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-white outline-none focus:border-emerald-400"
-                  />
-                </label>
-                <label className="text-sm font-medium text-slate-300">
-                  Fecha de inicio (opcional)
-                  <input
-                    type="date"
-                    value={startDate}
-                    onChange={(event) => setStartDate(event.target.value)}
-                    className="mt-2 min-h-11 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-white outline-none focus:border-emerald-400"
-                  />
-                </label>
-                <label className="text-sm font-medium text-slate-300">
-                  Fecha de finalización (opcional)
-                  <input
-                    type="date"
-                    min={startDate || undefined}
-                    value={endDate}
-                    onChange={(event) => setEndDate(event.target.value)}
-                    className="mt-2 min-h-11 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-white outline-none focus:border-emerald-400"
-                  />
-                </label>
-                <label className="text-sm font-medium text-slate-300 sm:col-span-2">
-                  Supervisor empresarial (opcional)
-                  <input
-                    maxLength={120}
-                    value={supervisor}
-                    onChange={(event) => setSupervisor(event.target.value)}
-                    className="mt-2 min-h-11 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-white outline-none focus:border-emerald-400"
-                  />
-                </label>
-              </div>
-              {studentError && (
-                <p role="alert" className="mt-4 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200">
-                  {studentError}
-                </p>
-              )}
-              <button
-                type="submit"
-                disabled={linkingStudent}
-                className="mt-4 min-h-11 rounded-lg bg-emerald-400 px-5 py-2.5 text-sm font-semibold text-slate-950 hover:bg-emerald-300 disabled:cursor-wait disabled:opacity-60"
-              >
-                {linkingStudent ? 'Vinculando...' : 'Vincular aprendiz'}
-              </button>
-            </form>
-          ) : (
-            <p className="rounded-xl border border-slate-700 bg-slate-900 p-4 text-sm text-slate-300">
-              Los aprendices se vinculan desde la cuenta del instructor. Aquí verás los registros compartidos en esta conexión.
-            </p>
-          )}
+            </div>
 
-          {studentError && role === 'empresa' && (
-            <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200">
-              {studentError}
-            </p>
-          )}
-
-          <div>
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-lg font-semibold text-white">Aprendices en seguimiento ({students.length})</h3>
+            <div role="tablist" aria-label="Colaboración" className="flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={() => void loadWorkspace(true)}
-                className="text-sm font-medium text-emerald-300 underline underline-offset-4 hover:text-emerald-200"
+                role="tab"
+                aria-selected={activeTab === 'mensajes'}
+                onClick={() => setActiveTab('mensajes')}
+                className={`rounded-lg px-4 py-2.5 text-sm font-semibold ${
+                  activeTab === 'mensajes' ? 'bg-emerald-500 text-slate-950' : 'bg-slate-900 text-slate-300 hover:bg-slate-700'
+                }`}
               >
-                Actualizar lista
+                Enviar comentario o documento
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'aprendices'}
+                onClick={() => setActiveTab('aprendices')}
+                className={`rounded-lg px-4 py-2.5 text-sm font-semibold ${
+                  activeTab === 'aprendices' ? 'bg-emerald-500 text-slate-950' : 'bg-slate-900 text-slate-300 hover:bg-slate-700'
+                }`}
+              >
+                Aprendices en común ({students.filter((student) => student.en_comun).length})
               </button>
             </div>
-            {students.length === 0 ? (
-              <p className="rounded-xl border border-dashed border-slate-700 px-5 py-10 text-center text-sm text-slate-400">
-                Aún no hay aprendices vinculados a esta conexión.
-              </p>
-            ) : (
-              <div className="grid gap-3 md:grid-cols-2">
-                {students.map((student) => (
-                  <article key={student.id} className="rounded-xl border border-slate-700 bg-slate-900 p-4">
-                    <h4 className="font-semibold text-white">{student.nombre}</h4>
-                    <a href={`mailto:${student.email}`} className="mt-1 inline-block text-sm text-emerald-300 underline underline-offset-4">
-                      {student.email}
-                    </a>
-                    <p className="mt-3 text-sm text-slate-300">{student.cargo}</p>
-                    <p className="mt-1 text-xs text-slate-500">
-                      {student.fecha_inicio || 'Sin fecha de inicio'} – {student.fecha_fin || 'Sin fecha de finalización'}
+
+            {activeTab === 'mensajes' ? (
+              <div className="rounded-xl border border-slate-700 bg-slate-900 p-4 sm:p-5">
+                <h3 className="mb-4 font-semibold text-white">Nuevo comentario o documento</h3>
+                <form onSubmit={(event) => void sendMessage(event)} className="space-y-4">
+                  <label className="block text-sm font-medium text-slate-300">
+                    Comentario
+                    <textarea
+                      rows={4}
+                      maxLength={2000}
+                      value={comment}
+                      onChange={(event) => setComment(event.target.value)}
+                      placeholder="Escribe un comentario para la otra parte..."
+                      className="mt-2 w-full resize-y rounded-lg border border-slate-700 bg-slate-800 px-3 py-2.5 text-white outline-none placeholder:text-slate-500 focus:border-emerald-400"
+                    />
+                    <span className="mt-1 block text-right text-xs text-slate-500">{comment.length}/2000</span>
+                  </label>
+
+                  <label className="block text-sm font-medium text-slate-300">
+                    Adjuntar documento (opcional, máximo 10 MB)
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.jpg,.jpeg,.png"
+                      onChange={(event) => setSelectedFile(event.target.files?.[0] ?? null)}
+                      className="mt-2 block w-full text-sm text-slate-300 file:mr-3 file:rounded-lg file:border-0 file:bg-slate-700 file:px-3 file:py-2 file:font-semibold file:text-white hover:file:bg-slate-600"
+                    />
+                  </label>
+                  {selectedFile && (
+                    <p className="text-xs text-slate-400">
+                      {selectedFile.name} · {formatFileSize(selectedFile.size)} · {FILE_TYPES[selectedFile.type] ?? selectedFile.type}
                     </p>
-                    <span className="mt-3 inline-block rounded-full bg-slate-700 px-3 py-1 text-xs font-medium text-slate-300">
-                      {student.estado === 'en_curso' ? 'En seguimiento' : student.estado}
-                    </span>
-                  </article>
-                ))}
+                  )}
+                  <button
+                    type="submit"
+                    disabled={sending}
+                    className="min-h-11 rounded-lg bg-emerald-400 px-5 py-2.5 text-sm font-semibold text-slate-950 hover:bg-emerald-300 disabled:cursor-wait disabled:opacity-60"
+                  >
+                    {sending ? 'Enviando...' : 'Enviar'}
+                  </button>
+                </form>
+              </div>
+            ) : (
+              <div className="space-y-5">
+                {studentError && (
+                  <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200">
+                    {studentError}
+                  </p>
+                )}
+                <section className="rounded-xl border border-slate-700 bg-slate-900 p-4 sm:p-5">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-lg font-semibold text-white">
+                      Aprendices en común ({students.filter((student) => student.en_comun).length})
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => void loadWorkspace(true)}
+                      className="text-sm font-medium text-emerald-300 underline underline-offset-4 hover:text-emerald-200"
+                    >
+                      Actualizar lista
+                    </button>
+                  </div>
+                  {students.some((student) => student.en_comun) ? (
+                    <div className="space-y-3">
+                      {students.filter((student) => student.en_comun).map((student) => (
+                        <article key={student.id} className="rounded-lg border border-slate-700 bg-slate-800 p-4">
+                          <h4 className="font-semibold text-white">{student.nombre}</h4>
+                          <a href={`mailto:${student.email}`} className="mt-1 inline-block text-sm text-emerald-300 underline underline-offset-4">
+                            {student.email}
+                          </a>
+                          <p className="mt-3 text-sm text-slate-300">{student.cargo}</p>
+                          <p className="mt-1 text-xs text-slate-500">
+                            {student.fecha_inicio || 'Sin fecha de inicio'} – {student.fecha_fin || 'Sin fecha de finalización'}
+                          </p>
+                          <span className="mt-3 inline-block rounded-full bg-emerald-400/10 px-3 py-1 text-xs font-medium text-emerald-300">
+                            {student.estado === 'en_curso' ? 'En seguimiento' : student.estado}
+                          </span>
+                        </article>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="rounded-lg border border-dashed border-slate-700 px-4 py-6 text-center text-sm text-slate-400">
+                      Todavía no hay aprendices vinculados a ambas partes de esta conexión.
+                    </p>
+                  )}
+                </section>
+
+                {students.some((student) => !student.en_comun) && (
+                  <section className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-4 sm:p-5">
+                    <h3 className="text-lg font-semibold text-white">Aprendices pendientes de confirmación</h3>
+                    <p className="mt-1 text-sm text-slate-400">
+                      Estos aprendices ya están registrados por la empresa. Confirma para agregarlos al seguimiento compartido.
+                    </p>
+                    <div className="mt-4 space-y-3">
+                      {students.filter((student) => !student.en_comun).map((student) => (
+                        <article key={student.id} className="rounded-lg border border-slate-700 bg-slate-900 p-4">
+                          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                            <div>
+                              <h4 className="font-semibold text-white">{student.nombre}</h4>
+                              <p className="mt-1 text-sm text-slate-400">{student.email}</p>
+                              <p className="mt-2 text-sm text-slate-300">{student.cargo}</p>
+                            </div>
+                            {role === 'instructor' ? (
+                              <button
+                                type="button"
+                                disabled={confirmingStudentId === student.id}
+                                onClick={() => void confirmStudent(student)}
+                                className="min-h-10 shrink-0 rounded-lg bg-emerald-400 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-300 disabled:cursor-wait disabled:opacity-60"
+                              >
+                                {confirmingStudentId === student.id ? 'Confirmando...' : 'Confirmar vínculo'}
+                              </button>
+                            ) : (
+                              <span className="shrink-0 text-sm text-amber-200">Pendiente del instructor</span>
+                            )}
+                          </div>
+                        </article>
+                      ))}
+                    </div>
+                  </section>
+                )}
+
+                {role === 'instructor' ? (
+                  <form onSubmit={(event) => void linkStudent(event)} className="rounded-xl border border-slate-700 bg-slate-900 p-4 sm:p-5">
+                    <h3 className="text-lg font-semibold text-white">Agregar otro aprendiz al seguimiento</h3>
+                    <p className="mt-1 text-sm text-slate-400">
+                      Usa este formulario si la empresa todavía no ha registrado al aprendiz.
+                    </p>
+                    <div className="mt-4 grid gap-4">
+                      <label className="text-sm font-medium text-slate-300">
+                        Correo del aprendiz
+                        <input
+                          type="email"
+                          required
+                          value={studentEmail}
+                          onChange={(event) => setStudentEmail(event.target.value)}
+                          className="mt-2 min-h-11 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-white outline-none focus:border-emerald-400"
+                        />
+                      </label>
+                      <label className="text-sm font-medium text-slate-300">
+                        Cargo o área de práctica
+                        <input
+                          required
+                          maxLength={120}
+                          value={studentPosition}
+                          onChange={(event) => setStudentPosition(event.target.value)}
+                          className="mt-2 min-h-11 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-white outline-none focus:border-emerald-400"
+                        />
+                      </label>
+                      <label className="text-sm font-medium text-slate-300">
+                        Fecha de inicio (opcional)
+                        <input
+                          type="date"
+                          value={startDate}
+                          onChange={(event) => setStartDate(event.target.value)}
+                          className="mt-2 min-h-11 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-white outline-none focus:border-emerald-400"
+                        />
+                      </label>
+                      <label className="text-sm font-medium text-slate-300">
+                        Fecha de finalización (opcional)
+                        <input
+                          type="date"
+                          min={startDate || undefined}
+                          value={endDate}
+                          onChange={(event) => setEndDate(event.target.value)}
+                          className="mt-2 min-h-11 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-white outline-none focus:border-emerald-400"
+                        />
+                      </label>
+                      <label className="text-sm font-medium text-slate-300">
+                        Supervisor empresarial (opcional)
+                        <input
+                          maxLength={120}
+                          value={supervisor}
+                          onChange={(event) => setSupervisor(event.target.value)}
+                          className="mt-2 min-h-11 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-white outline-none focus:border-emerald-400"
+                        />
+                      </label>
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={linkingStudent}
+                      className="mt-4 min-h-11 rounded-lg bg-emerald-400 px-5 py-2.5 text-sm font-semibold text-slate-950 hover:bg-emerald-300 disabled:cursor-wait disabled:opacity-60"
+                    >
+                      {linkingStudent ? 'Vinculando...' : 'Vincular aprendiz'}
+                    </button>
+                  </form>
+                ) : (
+                  <p className="rounded-xl border border-slate-700 bg-slate-900 p-4 text-sm text-slate-300">
+                    Los nuevos aprendices se agregan desde la cuenta del instructor o al registrar la práctica desde la cuenta de empresa.
+                  </p>
+                )}
               </div>
             )}
+          </div>
+
+          <div className="min-w-0 rounded-xl border border-slate-700 bg-slate-900 p-4 sm:p-5">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="font-semibold text-white">Comentarios y documentos recibidos</h3>
+                <p className="mt-1 text-sm text-slate-400">Historial compartido con {connection.other_name}</p>
+              </div>
+              <button
+                type="button"
+                disabled={refreshingMessages}
+                onClick={() => void refreshMessages()}
+                className="text-sm font-medium text-emerald-300 underline underline-offset-4 hover:text-emerald-200 disabled:opacity-60"
+              >
+                {refreshingMessages ? 'Actualizando...' : 'Actualizar'}
+              </button>
+            </div>
+            {messageError && (
+              <p role="alert" className="mb-4 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200">
+                {messageError}
+              </p>
+            )}
+            <div className="max-h-[42rem] space-y-3 overflow-y-auto" aria-live="polite">
+              {messages.length === 0 ? (
+                <p className="rounded-lg border border-dashed border-slate-700 px-4 py-8 text-center text-sm text-slate-400">
+                  Todavía no hay comentarios ni documentos. Inicia la conversación.
+                </p>
+              ) : messages.map((message) => (
+                <article key={message.id} className="rounded-lg border border-slate-700 bg-slate-800 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-semibold text-white">
+                      {message.sender_id === userId ? 'Tú' : connection.other_name}
+                    </p>
+                    <time className="text-xs text-slate-500" dateTime={message.created_at}>
+                      {formatDate(message.created_at)}
+                    </time>
+                  </div>
+                  {message.contenido && (
+                    <p className="mt-3 whitespace-pre-wrap break-words text-sm leading-6 text-slate-300">
+                      {message.contenido}
+                    </p>
+                  )}
+                  {message.archivo_path && message.archivo_nombre && message.signed_url && (
+                    <a
+                      href={message.signed_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      download={message.archivo_nombre}
+                      className="mt-3 inline-flex max-w-full items-center gap-2 rounded-lg border border-emerald-400/30 bg-emerald-400/10 px-3 py-2 text-sm font-medium text-emerald-200 underline underline-offset-4"
+                    >
+                      <span className="truncate">{message.archivo_nombre}</span>
+                    </a>
+                  )}
+                  {message.archivo_path && !message.signed_url && (
+                    <p role="alert" className="mt-3 text-sm text-rose-300">
+                      No se pudo preparar la descarga de {message.archivo_nombre}: {message.download_error ?? 'enlace no disponible'}.
+                    </p>
+                  )}
+                </article>
+              ))}
+            </div>
           </div>
         </div>
       )}

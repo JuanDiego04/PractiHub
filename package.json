@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "seed:local-instructor-test-users": "node scripts/seed-local-instructor-test-users.mjs"
   },
   "dependencies": {
     "@supabase/ssr": "^0.12.7",

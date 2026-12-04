@@ -185,13 +185,15 @@ export default function TutorEvaluacionesView() {
     setSavingId(student.id)
     let uploadedPath: string | null = null
     let persisted = false
+    let preserveUploadedFile = false
     let cleanupWarning = ''
+    const evaluationId = currentEvaluation?.id || crypto.randomUUID()
 
     try {
       if (selectedFile) uploadedPath = await uploadEvidence(selectedFile, student.id)
 
       const payload = {
-        calificacion: score,
+        calificacion: Number(score.toFixed(2)),
         retroalimentacion: draft.retroalimentacion.trim(),
         resultado: draft.resultado,
         ...(uploadedPath ? { evidencia_path: uploadedPath } : {}),
@@ -204,8 +206,32 @@ export default function TutorEvaluacionesView() {
           .eq('id', currentEvaluation.id)
           .eq('estudiante_asignado_id', student.id)
           .select('id')
-        if (error) throw new Error(`No se pudo actualizar la evaluación: ${error.message}`)
-        if (!data?.length) throw new Error('No se actualizó ningún registro. Actualiza el historial e inténtalo nuevamente.')
+        if (error || !data?.length) {
+          const { data: verifiedEvaluation, error: verificationError } = await supabase
+            .from('tutor_evaluaciones')
+            .select('id, calificacion, retroalimentacion, resultado, evidencia_path')
+            .eq('id', currentEvaluation.id)
+            .eq('estudiante_asignado_id', student.id)
+            .maybeSingle()
+
+          if (verificationError) {
+            preserveUploadedFile = Boolean(uploadedPath)
+            throw new Error(`Supabase no confirmó si la evaluación se guardó. ${uploadedPath ? 'El adjunto se conservó; ' : ''}actualiza el historial antes de volver a guardar. Detalle: ${verificationError.message}`)
+          }
+
+          const expectedEvidencePath = uploadedPath || currentEvaluation.evidencia_path
+          const updateWasSaved = verifiedEvaluation &&
+            Number(verifiedEvaluation.calificacion) === payload.calificacion &&
+            verifiedEvaluation.retroalimentacion === payload.retroalimentacion &&
+            verifiedEvaluation.resultado === payload.resultado &&
+            verifiedEvaluation.evidencia_path === expectedEvidencePath
+          if (!updateWasSaved) {
+            preserveUploadedFile = Boolean(uploadedPath && verifiedEvaluation?.evidencia_path === uploadedPath)
+            throw new Error(error
+              ? `No se pudo actualizar la evaluación: ${error.message}`
+              : 'No se actualizó ningún registro. Actualiza el historial e inténtalo nuevamente.')
+          }
+        }
         persisted = true
 
         if (uploadedPath && currentEvaluation.evidencia_path) {
@@ -218,15 +244,38 @@ export default function TutorEvaluacionesView() {
         setEditingId(null)
         setEditingStudentId(null)
       } else {
-        const { error } = await supabase.from('tutor_evaluaciones').insert({
+        const { error: insertError } = await supabase.from('tutor_evaluaciones').insert({
+          id: evaluationId,
           estudiante_asignado_id: student.id,
           ...payload,
         })
-        if (error) throw new Error(`No se pudo guardar la evaluación: ${error.message}`)
+        if (insertError) {
+          const { data: verifiedEvaluation, error: verificationError } = await supabase
+            .from('tutor_evaluaciones')
+            .select('id, calificacion, retroalimentacion, resultado, evidencia_path')
+            .eq('id', evaluationId)
+            .eq('estudiante_asignado_id', student.id)
+            .maybeSingle()
+
+          if (verificationError) {
+            preserveUploadedFile = Boolean(uploadedPath)
+            throw new Error(`Supabase no confirmó si la evaluación se guardó. ${uploadedPath ? 'El adjunto se conservó; ' : ''}actualiza el historial antes de volver a guardar. Detalle: ${verificationError.message}`)
+          }
+
+          const insertWasSaved = verifiedEvaluation &&
+            Number(verifiedEvaluation.calificacion) === payload.calificacion &&
+            verifiedEvaluation.retroalimentacion === payload.retroalimentacion &&
+            verifiedEvaluation.resultado === payload.resultado &&
+            verifiedEvaluation.evidencia_path === (uploadedPath || null)
+          if (!insertWasSaved) {
+            preserveUploadedFile = Boolean(uploadedPath && verifiedEvaluation?.evidencia_path === uploadedPath)
+            throw new Error(`No se pudo guardar la evaluación: ${insertError.message}`)
+          }
+        }
         persisted = true
       }
     } catch (submitError) {
-      if (uploadedPath && !persisted) {
+      if (uploadedPath && !persisted && !preserveUploadedFile) {
         try {
           await removeEvidence(uploadedPath)
         } catch (cleanupError) {

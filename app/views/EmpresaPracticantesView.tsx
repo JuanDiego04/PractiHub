@@ -51,6 +51,14 @@ export interface Novedad {
   created_at: string
 }
 
+interface FeedbackEmpresa {
+  id: string
+  tutor_estudiante_id: string
+  empresa_id: string
+  comentario: string
+  created_at: string
+}
+
 interface CompanySubmission {
   id: string
   tutor_estudiante_id: string
@@ -60,7 +68,7 @@ interface CompanySubmission {
   created_at: string
 }
 
-type PracticeTab = 'entregables' | 'novedades'
+type PracticeTab = 'entregables' | 'novedades' | 'feedback'
 
 const noveltyLabels: Record<Novedad['tipo'], string> = {
   retraso: 'Retraso',
@@ -74,6 +82,7 @@ export default function EmpresaPracticantesView() {
   const [deliverables, setDeliverables] = useState<Entregable[]>([])
   const [studentSubmissions, setStudentSubmissions] = useState<CompanySubmission[]>([])
   const [novelties, setNovelties] = useState<Novedad[]>([])
+  const [feedback, setFeedback] = useState<FeedbackEmpresa[]>([])
   const [selectedPracticeId, setSelectedPracticeId] = useState('')
   const [activeTab, setActiveTab] = useState<PracticeTab>('entregables')
   const [loading, setLoading] = useState(true)
@@ -82,12 +91,14 @@ export default function EmpresaPracticantesView() {
   const [saving, setSaving] = useState(false)
   const [registering, setRegistering] = useState(false)
   const [markingId, setMarkingId] = useState<string | null>(null)
+  const [savingFeedback, setSavingFeedback] = useState(false)
   const [selectedApplicationId, setSelectedApplicationId] = useState('')
   const [practiceStartDate, setPracticeStartDate] = useState('')
   const [practiceEndDate, setPracticeEndDate] = useState('')
   const [immediateSupervisor, setImmediateSupervisor] = useState('')
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
+  const [feedbackComment, setFeedbackComment] = useState('')
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
 
@@ -102,6 +113,11 @@ export default function EmpresaPracticantesView() {
   const practiceNovelties = useMemo(
     () => novelties.filter((item) => item.tutor_estudiante_id === selectedPractice?.id),
     [novelties, selectedPractice?.id],
+  )
+  const unreadPracticeNoveltyCount = practiceNovelties.filter((item) => item.estado === 'enviado').length
+  const practiceFeedback = useMemo(
+    () => feedback.filter((item) => item.tutor_estudiante_id === selectedPractice?.id),
+    [feedback, selectedPractice?.id],
   )
 
   const loadPractitioners = useCallback(async () => {
@@ -141,7 +157,7 @@ export default function EmpresaPracticantesView() {
         ...rows.map((item) => item.estudiante_id),
         ...(applications || []).map((item) => item.estudiante_id),
       ])]
-      const [studentsResult, deliverablesResult, noveltiesResult, evidenceResult] = await Promise.all([
+      const [studentsResult, deliverablesResult, noveltiesResult, evidenceResult, feedbackResult] = await Promise.all([
         studentIds.length
           ? supabase.from('perfiles').select('id, nombre, email').in('id', studentIds)
           : Promise.resolve({ data: [], error: null }),
@@ -154,11 +170,15 @@ export default function EmpresaPracticantesView() {
         assignmentIds.length
           ? supabase.from('evidencias_estudiantes').select('id, tutor_estudiante_id, titulo, descripcion, archivo_path, created_at').eq('empresa_id', user.id).eq('tipo', 'empresa').in('tutor_estudiante_id', assignmentIds).order('created_at', { ascending: false })
           : Promise.resolve({ data: [], error: null }),
+        assignmentIds.length
+          ? supabase.from('feedback_empresa').select('id, tutor_estudiante_id, empresa_id, comentario, created_at').eq('empresa_id', user.id).in('tutor_estudiante_id', assignmentIds).order('created_at', { ascending: false })
+          : Promise.resolve({ data: [], error: null }),
       ])
       if (studentsResult.error) throw new Error(`No se pudieron cargar los perfiles de los practicantes: ${studentsResult.error.message}`)
       if (deliverablesResult.error) throw new Error(`No se pudieron cargar los entregables: ${deliverablesResult.error.message}`)
       if (noveltiesResult.error) throw new Error(`No se pudieron cargar las novedades: ${noveltiesResult.error.message}`)
       if (evidenceResult.error) throw new Error(`No se pudieron cargar los archivos enviados por los aprendices: ${evidenceResult.error.message}`)
+      if (feedbackResult.error) throw new Error(`No se pudo cargar la retroalimentación: ${feedbackResult.error.message}`)
 
       const students = new Map((studentsResult.data || []).map((student) => [student.id, { nombre: student.nombre, email: student.email }]))
       const submissions = await Promise.all((evidenceResult.data || []).map(async (evidence) => {
@@ -191,6 +211,7 @@ export default function EmpresaPracticantesView() {
         : unregisteredApplications[0]?.id || '')
       setDeliverables((deliverablesResult.data || []) as Entregable[])
       setNovelties((noveltiesResult.data || []) as Novedad[])
+      setFeedback((feedbackResult.data || []) as FeedbackEmpresa[])
       setSelectedPracticeId((current) => rows.some((row) => row.id === current) ? current : rows[0]?.id || '')
     } catch (loadFailure) {
       setLoadError(loadFailure instanceof Error ? loadFailure.message : 'No se pudieron cargar los practicantes.')
@@ -299,13 +320,49 @@ export default function EmpresaPracticantesView() {
     }
   }
 
+  async function createFeedback(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!selectedPractice) {
+      setError('Selecciona un practicante para enviar retroalimentación.')
+      return
+    }
+
+    setSavingFeedback(true)
+    setMessage('')
+    setError('')
+    try {
+      const { data: { user }, error: authError } = await supabase.auth.getUser()
+      if (authError) throw new Error(`No se pudo verificar la sesión: ${authError.message}`)
+      if (!user) throw new Error('Inicia sesión nuevamente para enviar retroalimentación.')
+
+      const { data, error: insertError } = await supabase
+        .from('feedback_empresa')
+        .insert({
+          tutor_estudiante_id: selectedPractice.id,
+          empresa_id: user.id,
+          comentario: feedbackComment.trim(),
+        })
+        .select('id, tutor_estudiante_id, empresa_id, comentario, created_at')
+        .single()
+      if (insertError) throw new Error(`No se pudo enviar la retroalimentación: ${insertError.message}`)
+
+      setFeedback((current) => [data as FeedbackEmpresa, ...current])
+      setFeedbackComment('')
+      setMessage('La retroalimentación se envió al aprendiz.')
+    } catch (saveFailure) {
+      setError(saveFailure instanceof Error ? saveFailure.message : 'No se pudo enviar la retroalimentación.')
+    } finally {
+      setSavingFeedback(false)
+    }
+  }
+
   return (
     <main className="min-h-screen bg-slate-900 px-4 py-8 text-slate-100 sm:px-6 lg:px-10">
       <div className="mx-auto max-w-7xl">
         <header className="mb-8">
           <p className="text-sm font-semibold text-emerald-400">PRACTIHUB · EMPRESA</p>
           <h1 className="mt-3 text-3xl font-bold tracking-tight text-white sm:text-4xl">Mis practicantes</h1>
-          <p className="mt-2 max-w-2xl text-slate-400">Asigna entregables y consulta las novedades reportadas por tus practicantes.</p>
+          <p className="mt-2 max-w-2xl text-slate-400">Asigna entregables, envía retroalimentación y consulta las novedades reportadas por tus practicantes.</p>
         </header>
 
         {message && <p role="status" className="mb-5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-sm text-emerald-200">{message}</p>}
@@ -391,7 +448,8 @@ export default function EmpresaPracticantesView() {
 
             <div role="tablist" aria-label="Gestión del practicante" className="mb-5 flex gap-2 border-b border-slate-700 pb-3">
               <button type="button" role="tab" aria-selected={activeTab === 'entregables'} onClick={() => setActiveTab('entregables')} className={`rounded-lg px-4 py-2.5 text-sm font-semibold ${activeTab === 'entregables' ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}>Entregables</button>
-              <button type="button" role="tab" aria-selected={activeTab === 'novedades'} onClick={() => setActiveTab('novedades')} className={`rounded-lg px-4 py-2.5 text-sm font-semibold ${activeTab === 'novedades' ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}>Novedades ({novelties.filter((item) => item.estado === 'enviado').length})</button>
+              <button type="button" role="tab" aria-selected={activeTab === 'novedades'} onClick={() => setActiveTab('novedades')} className={`rounded-lg px-4 py-2.5 text-sm font-semibold ${activeTab === 'novedades' ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}>Novedades{unreadPracticeNoveltyCount > 0 ? ` (${unreadPracticeNoveltyCount})` : ''}</button>
+              <button type="button" role="tab" aria-selected={activeTab === 'feedback'} onClick={() => setActiveTab('feedback')} className={`rounded-lg px-4 py-2.5 text-sm font-semibold ${activeTab === 'feedback' ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}>Retroalimentación ({practiceFeedback.length})</button>
             </div>
 
             {activeTab === 'entregables' ? (
@@ -455,7 +513,7 @@ export default function EmpresaPracticantesView() {
                   )}
                 </section>
               </section>
-            ) : (
+            ) : activeTab === 'novedades' ? (
               <section role="tabpanel" className="rounded-2xl border border-slate-700 bg-slate-800 p-5 sm:p-6">
                 <h2 className="text-lg font-semibold text-white">Bandeja de novedades</h2>
                 {practiceNovelties.length === 0 ? (
@@ -478,6 +536,32 @@ export default function EmpresaPracticantesView() {
                     ))}
                   </ul>
                 )}
+              </section>
+            ) : (
+              <section role="tabpanel" className="space-y-5">
+                <form onSubmit={(event) => void createFeedback(event)} className="rounded-2xl border border-slate-700 bg-slate-800 p-5 sm:p-6">
+                  <h2 className="text-lg font-semibold text-white">Enviar retroalimentación</h2>
+                  <label className="mt-4 block text-sm font-medium text-slate-300">
+                    Comentario para el aprendiz
+                    <textarea required minLength={5} maxLength={3000} rows={4} value={feedbackComment} onChange={(event) => setFeedbackComment(event.target.value)} className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2.5 text-white outline-none focus:border-emerald-400" />
+                  </label>
+                  <button type="submit" disabled={savingFeedback} className="mt-4 rounded-lg bg-emerald-500 px-5 py-2.5 text-sm font-bold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-wait disabled:opacity-60">{savingFeedback ? 'Enviando...' : 'Enviar retroalimentación'}</button>
+                </form>
+                <section className="rounded-2xl border border-slate-700 bg-slate-800 p-5 sm:p-6">
+                  <h2 className="text-lg font-semibold text-white">Historial de retroalimentación</h2>
+                  {practiceFeedback.length === 0 ? (
+                    <p className="mt-4 rounded-xl border border-dashed border-slate-700 p-5 text-center text-sm text-slate-400">Aún no has enviado retroalimentación a este practicante.</p>
+                  ) : (
+                    <ul className="mt-4 space-y-3">
+                      {practiceFeedback.map((item) => (
+                        <li key={item.id} className="rounded-xl border border-slate-700 bg-slate-900/60 p-4">
+                          <p className="whitespace-pre-wrap text-sm leading-6 text-slate-300">{item.comentario}</p>
+                          <p className="mt-2 text-xs text-slate-500">Enviada {readableDate(item.created_at.slice(0, 10))}</p>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
               </section>
             )}
           </>

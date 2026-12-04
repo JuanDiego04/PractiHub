@@ -108,6 +108,32 @@ grant select, insert on public.conexiones_mensajes to authenticated;
 alter table public.conexiones_instructor_empresa enable row level security;
 alter table public.conexiones_mensajes enable row level security;
 
+create or replace function public.can_access_instructor_company_connection(p_connection_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+set row_security = off
+as $$
+  select exists (
+    select 1
+    from public.conexiones_instructor_empresa as connection
+    join public.perfiles as profile
+      on profile.id = auth.uid()
+    where connection.id = p_connection_id
+      and connection.estado = 'aceptada'
+      and profile.estado_cuenta = 'activo'
+      and (
+        (connection.instructor_id = auth.uid() and profile.rol = 'instructor')
+        or (connection.empresa_id = auth.uid() and profile.rol = 'empresa')
+      )
+  );
+$$;
+
+revoke all on function public.can_access_instructor_company_connection(uuid) from public, anon;
+grant execute on function public.can_access_instructor_company_connection(uuid) to authenticated;
+
 drop policy if exists conexiones_instructor_empresa_select_participant
   on public.conexiones_instructor_empresa;
 create policy conexiones_instructor_empresa_select_participant
@@ -119,16 +145,7 @@ drop policy if exists conexiones_mensajes_select_connected_participants
 create policy conexiones_mensajes_select_connected_participants
   on public.conexiones_mensajes for select to authenticated
   using (
-    exists (
-      select 1
-      from public.conexiones_instructor_empresa as connection
-      where connection.id = conexiones_mensajes.connection_id
-        and connection.estado = 'aceptada'
-        and (
-          (connection.instructor_id = auth.uid() and public.is_current_user_tutor())
-          or (connection.empresa_id = auth.uid() and public.is_current_user_company())
-        )
-    )
+    public.can_access_instructor_company_connection(connection_id)
   );
 
 drop policy if exists conexiones_mensajes_insert_connected_sender
@@ -138,16 +155,8 @@ create policy conexiones_mensajes_insert_connected_sender
   with check (
     sender_id = auth.uid()
     and (nullif(trim(contenido), '') is not null or archivo_path is not null)
-    and exists (
-      select 1
-      from public.conexiones_instructor_empresa as connection
-      where connection.id = conexiones_mensajes.connection_id
-        and connection.estado = 'aceptada'
-        and (
-          (connection.instructor_id = auth.uid() and public.is_current_user_tutor())
-          or (connection.empresa_id = auth.uid() and public.is_current_user_company())
-        )
-    )
+    and (archivo_path is null or archivo_path like connection_id::text || '/' || auth.uid()::text || '/%')
+    and public.can_access_instructor_company_connection(connection_id)
   );
 
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
@@ -175,44 +184,69 @@ set public = false,
     file_size_limit = excluded.file_size_limit,
     allowed_mime_types = excluded.allowed_mime_types;
 
+create or replace function public.can_read_connection_document(p_name text)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+set row_security = off
+as $$
+  select exists (
+    select 1
+    from public.conexiones_instructor_empresa as connection
+    join public.conexiones_mensajes as message
+      on message.connection_id = connection.id
+      and message.archivo_path = p_name
+    where connection.id::text = (storage.foldername(p_name))[1]
+      and public.can_access_instructor_company_connection(connection.id)
+  );
+$$;
+
+revoke all on function public.can_read_connection_document(text) from public, anon;
+grant execute on function public.can_read_connection_document(text) to authenticated;
+
 drop policy if exists conexiones_documentos_select_participant on storage.objects;
 create policy conexiones_documentos_select_participant
   on storage.objects for select to authenticated
   using (
     bucket_id = 'documentos_conexiones'
-    and exists (
-      select 1
-      from public.conexiones_instructor_empresa as connection
-      where connection.id::text = (storage.foldername(name))[1]
-        and connection.estado = 'aceptada'
-        and (
-          (connection.instructor_id = auth.uid() and public.is_current_user_tutor())
-          or (connection.empresa_id = auth.uid() and public.is_current_user_company())
-        )
-    )
-    and exists (
-      select 1
-      from public.conexiones_mensajes as message
-      where message.archivo_path = storage.objects.name
-    )
+    and public.can_read_connection_document(name)
   );
+
+create or replace function public.can_upload_connection_document(p_name text)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+set row_security = off
+as $$
+  select exists (
+    select 1
+    from public.conexiones_instructor_empresa as connection
+    join public.perfiles as profile
+      on profile.id = auth.uid()
+    where connection.id::text = (storage.foldername(p_name))[1]
+      and (storage.foldername(p_name))[2] = auth.uid()::text
+      and connection.estado = 'aceptada'
+      and profile.estado_cuenta = 'activo'
+      and (
+        (connection.instructor_id = auth.uid() and profile.rol = 'instructor')
+        or (connection.empresa_id = auth.uid() and profile.rol = 'empresa')
+      )
+  );
+$$;
+
+revoke all on function public.can_upload_connection_document(text) from public, anon;
+grant execute on function public.can_upload_connection_document(text) to authenticated;
 
 drop policy if exists conexiones_documentos_insert_participant on storage.objects;
 create policy conexiones_documentos_insert_participant
   on storage.objects for insert to authenticated
   with check (
     bucket_id = 'documentos_conexiones'
-    and (storage.foldername(name))[2] = auth.uid()::text
-    and exists (
-      select 1
-      from public.conexiones_instructor_empresa as connection
-      where connection.id::text = (storage.foldername(name))[1]
-        and connection.estado = 'aceptada'
-        and (
-          (connection.instructor_id = auth.uid() and public.is_current_user_tutor())
-          or (connection.empresa_id = auth.uid() and public.is_current_user_company())
-        )
-    )
+    and public.can_upload_connection_document(name)
   );
 
 drop policy if exists conexiones_documentos_delete_unregistered_upload
@@ -221,17 +255,7 @@ create policy conexiones_documentos_delete_unregistered_upload
   on storage.objects for delete to authenticated
   using (
     bucket_id = 'documentos_conexiones'
-    and (storage.foldername(name))[2] = auth.uid()::text
-    and exists (
-      select 1
-      from public.conexiones_instructor_empresa as connection
-      where connection.id::text = (storage.foldername(name))[1]
-        and connection.estado = 'aceptada'
-        and (
-          (connection.instructor_id = auth.uid() and public.is_current_user_tutor())
-          or (connection.empresa_id = auth.uid() and public.is_current_user_company())
-        )
-    )
+    and public.can_upload_connection_document(name)
     and not exists (
       select 1
       from public.conexiones_mensajes as message
@@ -501,6 +525,150 @@ begin
 end;
 $$;
 
+create or replace function public.list_instructor_company_students(p_connection_id uuid)
+returns table (
+  id uuid,
+  estudiante_id uuid,
+  nombre text,
+  email text,
+  cargo text,
+  fecha_inicio date,
+  fecha_fin date,
+  estado text,
+  en_comun boolean
+)
+language plpgsql
+stable
+security definer
+set search_path = ''
+set row_security = off
+as $$
+declare
+  v_user_id uuid := auth.uid();
+  v_role text;
+  v_instructor_id uuid;
+  v_empresa_id uuid;
+begin
+  select profile.rol
+    into v_role
+  from public.perfiles as profile
+  where profile.id = v_user_id
+    and profile.estado_cuenta = 'activo'
+    and profile.rol in ('instructor', 'empresa');
+
+  if not found then
+    raise exception 'Esta sección está disponible para instructores y empresas activas.';
+  end if;
+
+  select connection.instructor_id, connection.empresa_id
+    into v_instructor_id, v_empresa_id
+  from public.conexiones_instructor_empresa as connection
+  where connection.id = p_connection_id
+    and connection.estado = 'aceptada'
+    and (
+      (v_role = 'instructor' and connection.instructor_id = v_user_id)
+      or (v_role = 'empresa' and connection.empresa_id = v_user_id)
+    );
+
+  if not found then
+    raise exception 'No encontramos una conexión activa para consultar sus aprendices.';
+  end if;
+
+  return query
+  select
+    assignment.id,
+    assignment.estudiante_id,
+    student.nombre::text,
+    student.email::text,
+    assignment.cargo::text,
+    assignment.fecha_inicio,
+    assignment.fecha_fin,
+    assignment.estado::text,
+    coalesce(assignment.tutor_id = v_instructor_id, false)
+  from public.tutor_estudiantes as assignment
+  join public.perfiles as student
+    on student.id = assignment.estudiante_id
+  where assignment.empresa_id = v_empresa_id
+    and (
+      assignment.tutor_id = v_instructor_id
+      or (
+        assignment.tutor_id is null
+        and assignment.estado = 'en_curso'
+        and not exists (
+          select 1
+          from public.tutor_estudiantes as linked
+          where linked.tutor_id = v_instructor_id
+            and linked.empresa_id = v_empresa_id
+            and linked.estudiante_id = assignment.estudiante_id
+            and linked.estado = 'en_curso'
+        )
+      )
+    )
+  order by assignment.created_at desc;
+end;
+$$;
+
+create or replace function public.confirm_instructor_company_student(
+  p_connection_id uuid,
+  p_assignment_id uuid
+)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+set row_security = off
+as $$
+declare
+  v_user_id uuid := auth.uid();
+  v_empresa_id uuid;
+  v_student_id uuid;
+begin
+  if not public.is_current_user_tutor() then
+    raise exception 'Solo el instructor conectado puede confirmar un aprendiz.';
+  end if;
+
+  select connection.empresa_id
+    into v_empresa_id
+  from public.conexiones_instructor_empresa as connection
+  where connection.id = p_connection_id
+    and connection.instructor_id = v_user_id
+    and connection.estado = 'aceptada'
+  for update;
+
+  if not found then
+    raise exception 'La conexión no existe o ya no está activa.';
+  end if;
+
+  select assignment.estudiante_id
+    into v_student_id
+  from public.tutor_estudiantes as assignment
+  where assignment.id = p_assignment_id
+    and assignment.empresa_id = v_empresa_id
+    and assignment.tutor_id is null
+    and assignment.estado = 'en_curso'
+  for update;
+
+  if not found then
+    raise exception 'Este aprendiz ya fue confirmado o no pertenece a la empresa conectada.';
+  end if;
+
+  if exists (
+    select 1
+    from public.tutor_estudiantes as assignment
+    where assignment.tutor_id = v_user_id
+      and assignment.empresa_id = v_empresa_id
+      and assignment.estudiante_id = v_student_id
+      and assignment.estado = 'en_curso'
+  ) then
+    raise exception 'Este aprendiz ya está vinculado a esta conexión.';
+  end if;
+
+  update public.tutor_estudiantes
+  set tutor_id = v_user_id
+  where id = p_assignment_id;
+end;
+$$;
+
 create or replace function public.link_instructor_company_student(
   p_connection_id uuid,
   p_student_email text,
@@ -548,7 +716,7 @@ begin
   select profile.id
     into v_student_id
   from public.perfiles as profile
-  where lower(profile.email) = lower(trim(p_student_email))
+  where lower(trim(profile.email)) = lower(trim(p_student_email))
     and profile.rol = 'aprendiz'
     and profile.estado_cuenta = 'activo';
 
@@ -586,12 +754,16 @@ revoke all on function public.list_instructor_company_candidates(text) from publ
 revoke all on function public.list_instructor_company_connections() from public, anon;
 revoke all on function public.request_instructor_company_connection(uuid, text) from public, anon;
 revoke all on function public.respond_instructor_company_connection(uuid, text) from public, anon;
+revoke all on function public.list_instructor_company_students(uuid) from public, anon;
+revoke all on function public.confirm_instructor_company_student(uuid, uuid) from public, anon;
 revoke all on function public.link_instructor_company_student(uuid, text, text, date, date, text) from public, anon;
 
 grant execute on function public.list_instructor_company_candidates(text) to authenticated;
 grant execute on function public.list_instructor_company_connections() to authenticated;
 grant execute on function public.request_instructor_company_connection(uuid, text) to authenticated;
 grant execute on function public.respond_instructor_company_connection(uuid, text) to authenticated;
+grant execute on function public.list_instructor_company_students(uuid) to authenticated;
+grant execute on function public.confirm_instructor_company_student(uuid, uuid) to authenticated;
 grant execute on function public.link_instructor_company_student(uuid, text, text, date, date, text) to authenticated;
 
 notify pgrst, 'reload schema';

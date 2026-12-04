@@ -156,6 +156,7 @@ export default function UserProfileView() {
     let uploadedPath: string | null = null
     let photoUploaded = false
     let profileSaved = false
+    let preserveUploadedPhoto = false
     try {
       if (photo) {
         const safeName = photo.name.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-zA-Z0-9._-]/g, '_')
@@ -176,7 +177,28 @@ export default function UserProfileView() {
         p_telefono: normalizedPhone,
         p_foto_perfil_path: nextPath,
       })
-      if (updateError) throw new Error(profileSchemaMessage(`No se pudo actualizar el perfil: ${updateError.message}`, updateError.code))
+      if (updateError) {
+        const { data: verifiedProfile, error: verificationError } = await supabase
+          .from('perfiles')
+          .select('nombre, telefono, foto_perfil_path')
+          .eq('id', profile.id)
+          .maybeSingle()
+
+        if (verificationError) {
+          preserveUploadedPhoto = photoUploaded
+          throw new Error(`Supabase no confirmó si el perfil se guardó. ${photoUploaded ? 'La foto se conservó; ' : ''}actualiza la página y revisa tu perfil antes de volver a guardar. Detalle: ${verificationError.message}`)
+        }
+        if (
+          !verifiedProfile ||
+          verifiedProfile.nombre !== nombre.trim() ||
+          verifiedProfile.telefono !== normalizedPhone ||
+          verifiedProfile.foto_perfil_path !== nextPath
+        ) {
+          preserveUploadedPhoto = verifiedProfile?.foto_perfil_path === uploadedPath
+          const preserveNotice = preserveUploadedPhoto ? ' La foto se conservó porque el perfil ya la referencia.' : ''
+          throw new Error(`${profileSchemaMessage(`No se pudo actualizar el perfil: ${updateError.message}`, updateError.code)}${preserveNotice}`)
+        }
+      }
       profileSaved = true
 
       const previousPath = profile.foto_perfil_path
@@ -201,7 +223,7 @@ export default function UserProfileView() {
       }
       setMessage('Tus datos personales se actualizaron correctamente.')
     } catch (saveFailure) {
-      if (uploadedPath && photoUploaded && !profileSaved) {
+      if (uploadedPath && photoUploaded && !profileSaved && !preserveUploadedPhoto) {
         const { error: cleanupError } = await supabase.storage.from('fotos_perfil').remove([uploadedPath])
         if (cleanupError) {
           setError(`${saveFailure instanceof Error ? saveFailure.message : 'No se pudo actualizar el perfil.'} Además, no se pudo eliminar la foto temporal: ${cleanupError.message}`)

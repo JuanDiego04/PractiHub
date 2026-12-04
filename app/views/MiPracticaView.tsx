@@ -193,7 +193,7 @@ export default function MiPracticaView() {
           ? supabase.from('perfiles').select('id, nombre').in('id', tutorIds)
           : Promise.resolve({ data: [], error: null }),
         companyIds.length
-          ? supabase.from('perfiles').select('id, nombre').in('id', companyIds)
+          ? supabase.from('perfiles').select('id, nombre, nombre_empresa').in('id', companyIds)
           : Promise.resolve({ data: [], error: null }),
         supabase
           .from('tutor_evaluaciones')
@@ -212,7 +212,10 @@ export default function MiPracticaView() {
       if (evidenceResult.error) throw new Error(schemaSetupMessage(`No se pudo cargar el historial de entregas: ${evidenceResult.error.message}`, evidenceResult.error.code))
 
       const tutors = new Map((tutorsResult.data || []).map((profile) => [profile.id, { nombre: profile.nombre }]))
-      const companies = new Map((companiesResult.data || []).map((profile) => [profile.id, { nombre: profile.nombre }]))
+      const companies = new Map((companiesResult.data || []).map((profile) => [
+        profile.id,
+        { nombre: profile.nombre_empresa?.trim() || profile.nombre },
+      ]))
       const mappedPractices = assignments.map((assignment) => ({
         id: assignment.id,
         assignment,
@@ -352,6 +355,7 @@ export default function MiPracticaView() {
     setMessage('')
     let uploadedPath: string | null = null
     let fileUploaded = false
+    let preserveUploadedFile = false
     try {
       const { data: { user }, error: authError } = await supabase.auth.getUser()
       if (authError) throw new Error(`No se pudo verificar la sesión: ${authError.message}`)
@@ -383,9 +387,27 @@ export default function MiPracticaView() {
         })
         .select('id, tutor_estudiante_id, tipo, titulo, descripcion, archivo_path, created_at')
         .single()
-      if (insertError) throw new Error(`El archivo se subió, pero no se pudo guardar el registro: ${insertError.message}`)
+      let savedEvidence = data
+      if (insertError) {
+        const { data: verifiedEvidence, error: verificationError } = await supabase
+          .from('evidencias_estudiantes')
+          .select('id, tutor_estudiante_id, tipo, titulo, descripcion, archivo_path, created_at')
+          .eq('archivo_path', uploadedPath)
+          .eq('estudiante_id', user.id)
+          .maybeSingle()
 
-      setEvidences((current) => [data as StudentEvidence, ...current])
+        if (verificationError) {
+          preserveUploadedFile = true
+          throw new Error(`Supabase no confirmó si el registro se guardó. El archivo se conservó; actualiza la página y revisa la bitácora antes de volver a enviarlo. Detalle: ${verificationError.message}`)
+        }
+        if (!verifiedEvidence) {
+          throw new Error(`El archivo se subió, pero no se pudo guardar el registro: ${insertError.message}`)
+        }
+        savedEvidence = verifiedEvidence
+      }
+      if (!savedEvidence) throw new Error('Supabase no devolvió el registro guardado.')
+
+      setEvidences((current) => [savedEvidence as StudentEvidence, ...current])
       if (kind === 'academica') {
         setAcademicTitle('')
         setAcademicDescription('')
@@ -397,7 +419,7 @@ export default function MiPracticaView() {
       }
       setMessage(kind === 'academica' ? 'Bitácora enviada al instructor correctamente.' : 'Entregable enviado a la empresa correctamente.')
     } catch (submitFailure) {
-      if (uploadedPath && fileUploaded) {
+      if (uploadedPath && fileUploaded && !preserveUploadedFile) {
         const { error: cleanupError } = await supabase.storage.from('evidencias_estudiantes').remove([uploadedPath])
         if (cleanupError) {
           setError(`${submitFailure instanceof Error ? submitFailure.message : 'No se pudo enviar el archivo.'} Además, no se pudo retirar el archivo temporal: ${cleanupError.message}`)

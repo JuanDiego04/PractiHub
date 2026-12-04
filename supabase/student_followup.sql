@@ -99,7 +99,7 @@ begin
   select perfil.id, perfil.nombre
     into v_estudiante_id, v_nombre
   from public.perfiles as perfil
-  where lower(perfil.email) = lower(trim(p_email))
+  where lower(trim(perfil.email)) = lower(trim(p_email))
     and perfil.rol = 'aprendiz';
 
   if not found then

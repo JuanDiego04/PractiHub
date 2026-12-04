@@ -250,7 +250,7 @@ begin
   select profile.id, profile.nombre
     into v_estudiante_id, v_nombre
   from public.perfiles as profile
-  where lower(profile.email) = lower(trim(p_email))
+  where lower(trim(profile.email)) = lower(trim(p_email))
     and profile.rol = 'aprendiz';
 
   if not found then

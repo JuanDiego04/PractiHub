@@ -1,5 +1,15 @@
 -- Ejecuta este archivo en Supabase SQL Editor después de tutor_module.sql.
--- ofertas debe tener empresa_id como FK a perfiles(id), como usa el catálogo de ofertas.
+-- Crea el catálogo base si aún no existe; conserva sin cambios los catálogos existentes.
+
+create table if not exists public.ofertas (
+  id uuid primary key default gen_random_uuid(),
+  empresa_id uuid not null references public.perfiles(id) on delete cascade,
+  titulo text not null,
+  descripcion text not null,
+  requisitos text not null default '',
+  estado text not null default 'activa' check (estado in ('activa', 'cerrada')),
+  created_at timestamptz not null default now()
+);
 
 do $$
 begin
@@ -310,7 +320,7 @@ begin
   select perfil.id, perfil.nombre
     into v_estudiante_id, v_nombre
   from public.perfiles as perfil
-  where lower(perfil.email) = lower(trim(p_email))
+  where lower(trim(perfil.email)) = lower(trim(p_email))
     and perfil.rol = 'aprendiz';
 
   if not found then
@@ -509,7 +519,8 @@ begin
   from public.ofertas
   where id = new.oferta_id;
 
-  select nombre into v_company_name
+  select coalesce(nullif(trim(nombre_empresa), ''), nullif(trim(nombre), ''))
+    into v_company_name
   from public.perfiles
   where id = new.empresa_id;
 

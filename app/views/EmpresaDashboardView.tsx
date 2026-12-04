@@ -188,8 +188,8 @@ export default function EmpresaDashboardView({
   const companyInitial = (companyName || accountName || 'E').trim().slice(0, 1).toUpperCase()
 
   return (
-    <div className="min-h-screen bg-[#0b1220] text-slate-100 lg:flex">
-      <aside className="flex w-full shrink-0 flex-col border-b border-slate-800 bg-[#0a1020] px-4 py-4 lg:sticky lg:top-0 lg:h-screen lg:self-start lg:overflow-y-auto lg:border-b-0 lg:border-r lg:w-64 lg:px-4 lg:py-7">
+    <div className="min-h-screen bg-slate-900 text-slate-100 lg:flex">
+      <aside className="flex w-full shrink-0 flex-col border-b border-slate-800 bg-slate-950 px-4 py-4 lg:sticky lg:top-0 lg:h-screen lg:self-start lg:overflow-y-auto lg:border-b-0 lg:border-r lg:w-64 lg:px-4 lg:py-7">
         <Link href="/" className="mb-5 text-2xl font-extrabold tracking-tight text-emerald-400 lg:mb-12 lg:px-3">PractiHub</Link>
         <nav aria-label="Navegación de empresa" className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:flex lg:flex-1 lg:flex-col lg:gap-2">
           <Link href="/empresa/dashboard" aria-current="page" className="flex items-center gap-3 rounded-xl bg-slate-800/80 px-3 py-3 text-sm font-medium text-emerald-300">
